@@ -33,6 +33,7 @@ export function openDatabase(path = process.env.DB_PATH || 'data/barberpro.sqlit
   const db = new DatabaseSync(path);
   db.exec(`
     PRAGMA foreign_keys = ON;
+    PRAGMA recursive_triggers = ON;
     PRAGMA busy_timeout = 5000;
     PRAGMA journal_mode = WAL;
     CREATE TABLE IF NOT EXISTS shops (
@@ -43,9 +44,38 @@ export function openDatabase(path = process.env.DB_PATH || 'data/barberpro.sqlit
       name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('owner','barber','cashier')), UNIQUE(shop_id,id)
     );
+    CREATE TABLE IF NOT EXISTS platform_admins (
+      id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS platform_sessions (
+      token TEXT PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES platform_admins(id),
+      expires INTEGER NOT NULL, shop_id INTEGER REFERENCES shops(id)
+    );
+    CREATE TABLE IF NOT EXISTS platform_shop_actors (
+      admin_id INTEGER NOT NULL REFERENCES platform_admins(id), shop_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(admin_id,shop_id),
+      FOREIGN KEY(shop_id,user_id) REFERENCES users(shop_id,id)
+    );
+    CREATE TABLE IF NOT EXISTS shop_principals (
+      shop_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL UNIQUE,
+      FOREIGN KEY(shop_id,user_id) REFERENCES users(shop_id,id)
+    );
+    CREATE TABLE IF NOT EXISTS platform_activity (
+      id INTEGER PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES platform_admins(id),
+      shop_id INTEGER NOT NULL REFERENCES shops(id), method TEXT NOT NULL, path TEXT NOT NULL,
+      occurred_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS sessions (
       token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS password_resets (
+      token TEXT PRIMARY KEY, user_id INTEGER REFERENCES users(id),
+      phone_key TEXT NOT NULL, ip_key TEXT NOT NULL, code_hash TEXT NOT NULL,
+      created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS password_reset_phone ON password_resets(phone_key,created_at);
+    CREATE INDEX IF NOT EXISTS password_reset_ip ON password_resets(ip_key,created_at);
+    CREATE INDEX IF NOT EXISTS password_reset_time ON password_resets(created_at);
     CREATE TABLE IF NOT EXISTS catalog (
       id INTEGER PRIMARY KEY, shop_id INTEGER NOT NULL REFERENCES shops(id),
       kind TEXT NOT NULL CHECK(kind IN ('service','product')), name TEXT NOT NULL,
@@ -101,6 +131,12 @@ export function openDatabase(path = process.env.DB_PATH || 'data/barberpro.sqlit
       FOREIGN KEY(shop_id,appointment_id) REFERENCES appointments(shop_id,id)
     );
     CREATE INDEX IF NOT EXISTS appointment_shop_paid ON appointments(shop_id, paid_at);
+    CREATE TABLE IF NOT EXISTS session_receipts (
+      session_token TEXT NOT NULL, shop_id INTEGER NOT NULL, appointment_id INTEGER NOT NULL, recorded_at INTEGER NOT NULL,
+      PRIMARY KEY(session_token,shop_id),
+      FOREIGN KEY(shop_id,appointment_id) REFERENCES appointments(shop_id,id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS session_receipts_age ON session_receipts(recorded_at);
     CREATE INDEX IF NOT EXISTS appointment_shop_barber ON appointments(shop_id, barber_id);
     CREATE INDEX IF NOT EXISTS appointment_shop_receiver ON appointments(shop_id, paid_by, paid_at);
   `);
@@ -110,6 +146,19 @@ export function openDatabase(path = process.env.DB_PATH || 'data/barberpro.sqlit
 
 function migrateDatabase(db) {
   transaction(db,() => {
+    if (!db.prepare('PRAGMA table_info(platform_admins)').all().some(column => column.name === 'username')) {
+      db.exec(`
+        ALTER TABLE platform_admins ADD COLUMN username TEXT COLLATE NOCASE;
+        ALTER TABLE platform_admins ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN (0,1));
+        ALTER TABLE platform_admins ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0 CHECK(local_only IN (0,1));
+        CREATE UNIQUE INDEX platform_admin_username ON platform_admins(username);
+        CREATE UNIQUE INDEX platform_admin_primary ON platform_admins(is_primary) WHERE is_primary = 1;
+        CREATE TRIGGER platform_admin_primary_update BEFORE UPDATE ON platform_admins
+          WHEN OLD.is_primary = 1 BEGIN SELECT RAISE(ABORT,'Administrador máximo protegido'); END;
+        CREATE TRIGGER platform_admin_primary_delete BEFORE DELETE ON platform_admins
+          WHEN OLD.is_primary = 1 BEGIN SELECT RAISE(ABORT,'Administrador máximo protegido'); END;
+      `);
+    }
     if (!db.prepare('PRAGMA table_info(product_stock)').all().some(column => column.name === 'allow_negative')) {
       db.exec(`
         CREATE TEMP TABLE stock_movements_migration AS SELECT * FROM stock_movements;
@@ -123,12 +172,22 @@ function migrateDatabase(db) {
         DROP TABLE product_stock_legacy;
       `);
     }
+    if (!db.prepare('PRAGMA table_info(stock_movements)').all().some(column => column.name === 'operation')) {
+      db.exec(`
+        ALTER TABLE stock_movements ADD COLUMN operation TEXT CHECK(operation IN ('initial','entry','adjustment'));
+        ALTER TABLE stock_movements ADD COLUMN reason TEXT;
+        CREATE INDEX stock_movement_history ON stock_movements(shop_id,product_id,id);
+      `);
+    }
     const appointmentColumns = db.prepare('PRAGMA table_info(appointments)').all();
     if (!appointmentColumns.some(column => column.name === 'is_open')) {
       db.exec(`
         ALTER TABLE appointments ADD COLUMN is_open INTEGER NOT NULL DEFAULT 0 CHECK(is_open IN (0,1));
         ALTER TABLE appointments ADD COLUMN queued_at INTEGER;
       `);
+    }
+    if (!appointmentColumns.some(column => column.name === 'is_direct')) {
+      db.exec('ALTER TABLE appointments ADD COLUMN is_direct INTEGER NOT NULL DEFAULT 0 CHECK(is_direct IN (0,1))');
     }
     const userColumns = db.prepare('PRAGMA table_info(users)').all();
     if (!userColumns.some(column => column.name === 'deleted_at')) {
@@ -179,11 +238,17 @@ function migrateDatabase(db) {
         link.run(row.shop_id,customerPhoneKey(row.phone),row.id,row.shop_id);
       }
     }
+    db.exec(`
+      INSERT OR IGNORE INTO shop_principals(shop_id,user_id)
+      SELECT shop_id,min(id) FROM users WHERE role = 'owner' AND deleted_at IS NULL
+        AND id NOT IN (SELECT user_id FROM platform_shop_actors) GROUP BY shop_id
+    `);
     db.exec('CREATE INDEX IF NOT EXISTS appointment_open_customer ON appointments(shop_id,barber_id,customer_id) WHERE paid_at IS NULL');
   });
 }
 
 export function transaction(db, work) {
+  if (db.isTransaction) return work();
   db.exec('BEGIN IMMEDIATE');
   try {
     const result = work();
@@ -203,14 +268,3 @@ export function verifyPassword(password, stored) {
   if (!stored) return false;
   return timingSafeEqual(Buffer.from(stored), Buffer.from(hashPassword(password, stored.split(':')[0])));
 }
-
-
-
-
-
-
-
-
-
-
-

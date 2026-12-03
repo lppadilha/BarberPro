@@ -6,8 +6,9 @@ transaction(db, () => {
     if (db.prepare('SELECT id FROM users WHERE email = ?').get('dono@' + slug + '.test')) continue;
     const { lastInsertRowid: id } = db.prepare('INSERT INTO shops(name,timezone) VALUES(?,?)').run(shop, 'America/Cuiaba');
     for (const [role, name, email] of [['owner','Rafael Costa','dono'],['barber','Lucas Silva','barbeiro'],['cashier','Marina Rocha','caixa']]) {
-      db.prepare('INSERT INTO users(shop_id,name,email,password,role) VALUES(?,?,?,?,?)')
-        .run(id,name,email + '@' + slug + '.test',hashPassword('BarberPro123!'),role);
+      const user = db.prepare('INSERT INTO users(shop_id,name,email,password,role) VALUES(?,?,?,?,?)')
+        .run(id,name,email + '@' + slug + '.test',hashPassword('BarberPro123!'),role).lastInsertRowid;
+      if (role === 'owner') db.prepare('INSERT INTO shop_principals(shop_id,user_id) VALUES(?,?)').run(id,user);
     }
     for (const [kind,name,price] of [['service','Corte clássico',4500],['service','Barba completa',3000],['product','Pomada modeladora',3500]]) {
       db.prepare('INSERT INTO catalog(shop_id,kind,name,price) VALUES(?,?,?,?)').run(id,kind,name,price);

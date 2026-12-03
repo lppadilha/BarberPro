@@ -1,8 +1,212 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { randomBytes } from 'node:crypto';
 import { openDatabase, hashPassword } from './database.js';
 import { createApp } from './server.js';
+
+test('recuperação por telefone valida código, troca a senha e encerra sessões anteriores',async t => {
+  const db = openDatabase(':memory:');
+  let now = Date.now();
+  const messages = [];
+  const server = createApp(db,() => now,(to,code) => messages.push({to,code})).listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); db.close(); });
+  db.prepare('INSERT INTO shops(name,timezone) VALUES(?,?)').run('Barbearia teste','America/Cuiaba');
+  const phone = '65988880000';
+  const oldPassword = randomBytes(16).toString('hex');
+  const password = randomBytes(16).toString('hex');
+  db.prepare("INSERT INTO users(shop_id,name,email,password,role,phone) VALUES(1,'Dono','dono@example.test',?,'owner',?)")
+    .run(hashPassword(oldPassword),phone);
+  const origin = 'http://127.0.0.1:' + server.address().port + '/api/';
+  const request = async (route,status,body,cookie) => {
+    const response = await fetch(origin + route,{method:body ? 'POST' : 'GET',
+      headers:{...(body && {'Content-Type':'application/json'}),...(cookie && {Cookie:cookie})},
+      body:body && JSON.stringify(body)});
+    assert.equal(response.status,status);
+    return {...await response.json(),cookie:response.headers.get('set-cookie')?.split(';')[0]};
+  };
+  const session = await request('login',200,{email:phone,password:oldPassword});
+  const unknown = await request('password-reset/request',200,{identifier:'usuario-inexistente'});
+  assert.match(unknown.ticket,/^[a-f0-9]{64}$/);
+  assert.equal(unknown.maskedPhone,null);
+  assert.equal(messages.length,0);
+  const expired = await request('password-reset/request',200,{identifier:'DONO@example.test'});
+  assert.equal(expired.maskedPhone,'*********00');
+  const expiredCode = messages.at(-1).code;
+  now += 10 * 60 * 1000;
+  await request('password-reset/confirm',400,{ticket:expired.ticket,code:expiredCode,password});
+  const active = await request('password-reset/request',200,{identifier:'+55 (65) 98888-0000'});
+  assert.equal(active.maskedPhone,'*********00');
+  const message = messages.at(-1);
+  assert.equal(message.to,'+55' + phone);
+  assert.match(message.code,/^\d{6}$/);
+  const invalid = message.code === '000000' ? '111111' : '000000';
+  await request('password-reset/confirm',400,{ticket:active.ticket,code:invalid,password});
+  await request('password-reset/confirm',400,{ticket:active.ticket,code:message.code,password:'curta'});
+  await request('password-reset/confirm',200,{ticket:active.ticket,code:message.code,password});
+  await request('password-reset/confirm',400,{ticket:active.ticket,code:message.code,password});
+  await request('me',401,null,session.cookie);
+  await request('login',401,{email:phone,password:oldPassword});
+  await request('login',200,{email:phone,password});
+  await request('password-reset/request',200,{phone});
+  await request('password-reset/request',429,{phone});
+});
+
+test('administração em duas barbearias, venda direta e confirmação de destino', async t => {
+  const db = openDatabase(':memory:');
+  const server = createApp(db).listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(async () => {
+    await new Promise(resolve => {
+      server.close(resolve);
+      server.closeAllConnections();
+    });
+    db.close();
+  });
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const send = async (path,status,{session = {},method = 'GET',body} = {}) => {
+    const response = await fetch(origin + path,{method,redirect:'manual',signal:AbortSignal.timeout(5000),headers:{
+      ...(session.cookie && {Cookie:session.cookie}),...(session.scope && {'X-BarberPro-Scope':session.scope}),
+      ...(body && {'Content-Type':'application/json'}),
+    },body:body && JSON.stringify(body)});
+    const payload = await response.text();
+    const data = response.headers.get('content-type')?.includes('json') ? JSON.parse(payload) : null;
+    assert.equal(response.status,status,method + ' ' + path + ' ' + JSON.stringify(data?.error));
+    return {data,cookie:response.headers.get('set-cookie')?.split(';')[0]};
+  };
+  const api = async (path,status,session,body,method = body ? 'POST' : 'GET') =>
+    (await send('/api/' + path,status,{session,method,body})).data;
+  const login = async owner => {
+    const {cookie} = await send('/api/login',200,{method:'POST',body:{email:owner.phone,password:owner.password}});
+    return {cookie};
+  };
+  const adminPassword = randomBytes(24).toString('hex');
+  const email = 'plataforma@example.test';
+  const username = 'admin-de-teste';
+  const adminId = db.prepare('INSERT INTO platform_admins(email,username,password,is_primary) VALUES(?,?,?,1)')
+    .run(email,username,hashPassword(adminPassword)).lastInsertRowid;
+  assert.throws(() => db.prepare('UPDATE platform_admins SET username = ? WHERE id = ?').run('outro',adminId),/protegido/);
+  assert.throws(() => db.prepare('DELETE FROM platform_admins WHERE id = ?').run(adminId),/protegido/);
+  await send('/admin',302);
+  await send('/api/admin/shops',401);
+  await send('/api/admin/login',200,{method:'POST',body:{email,password:adminPassword}});
+  const {cookie,data} = await send('/api/login',200,{method:'POST',body:{email:username,password:adminPassword}});
+  assert.equal(data.platform,true);
+  await send('/api/login',401,{method:'POST',body:{email:username,password:adminPassword + 'inválida'}});
+  const byUsername = await send('/api/admin/login',200,{method:'POST',body:{identifier:username.toUpperCase(),password:adminPassword}});
+  await send('/admin',200,{session:{cookie:byUsername.cookie}});
+  const admin = {cookie};
+  await send('/admin',200,{session:admin});
+  const center = await api('admin/shops',201,admin,{name:'Barbearia Horizonte',owner:{name:'Ana Costa',phone:'65900000001'}});
+  const north = await api('admin/shops',201,admin,{name:'Barbearia Aurora',owner:{name:'Bia Lima',phone:'65900000002'}});
+  await api('admin/shops',409,admin,{name:'Cadastro rejeitado',owner:{name:'Ana Costa',phone:center.owner.phone}});
+  const shops = await api('admin/shops',200,admin);
+  assert.deepEqual(shops.map(row => row.name),['Barbearia Aurora','Barbearia Horizonte']);
+  const [owner,northOwner] = await Promise.all([login(center.owner),login(north.owner)]);
+  await send('/admin',302,{session:owner});
+  await api('admin/shops',401,owner);
+  await api('admin/scope',200,admin,{shop_id:center.id});
+  const identity = await api('me',200,admin);
+  assert.equal(identity.shop,shops[1].name);
+  assert.equal(identity.principal_id,center.owner.id);
+  assert.notEqual(identity.id,center.owner.id);
+  const scoped = {...admin,scope:identity.shop_id + ':' + identity.id};
+  const people = await api('users',200,scoped);
+  assert.deepEqual(people.map(row => [row.id,row.principal]),[[center.owner.id,1]]);
+  await api('users/' + center.owner.id,403,scoped,{name:'Outro',phone:center.owner.phone,roles:['cashier']},'PATCH');
+  await api('users/' + center.owner.id,403,owner,{},'DELETE');
+  await api('catalog',200,scoped,{name:'Pomada',kind:'product',price:1000,
+    stock:{tracked:true,cost:500,quantity:1,maximum:10,minimum:1,version:0}});
+  const movement = db.prepare('SELECT user_id FROM stock_movements WHERE shop_id = ?').get(center.id);
+  assert.equal(movement.user_id,identity.id);
+  assert.equal(db.prepare("SELECT admin_id FROM platform_activity WHERE path = '/api/catalog'").get().admin_id,adminId);
+  assert.equal((await api('direct-sales/catalog',200,scoped)).length,1);
+  await api('admin/scope',200,admin,{shop_id:north.id});
+  assert.equal((await api('me',200,admin)).principal_id,north.owner.id);
+  assert.deepEqual((await api('users',200,admin)).map(row => row.id),[north.owner.id]);
+  await api('catalog',409,scoped,{name:'Loja errada',kind:'product',price:100});
+  assert.deepEqual(await api('catalog',200,admin),[]);
+  assert.deepEqual(await api('catalog',200,northOwner),[]);
+  const northIdentity = await api('me',200,admin);
+  await api('admin/leave',200,{...admin,scope:north.id + ':' + northIdentity.id},{});
+  await api('me',401,admin);
+
+  await t.test('caixas vendem produtos e o servidor protege estoque, histórico e faturamento', async t => {
+    const cashier = await login(await api('users',201,owner,{name:'Cássia',phone:'65900000003',roles:['cashier']}));
+    const combined = await login(await api('users',201,owner,{name:'Davi',phone:'65900000004',roles:['barber','cashier']}));
+    const barber = await login(await api('users',201,owner,{name:'Eva',phone:'65900000005',roles:['barber']}));
+    const otherCashier = await login(await api('users',201,northOwner,{name:'Flávia',phone:'65900000006',roles:['cashier']}));
+    await api('catalog',200,owner,{name:'Corte',kind:'service',price:3000});
+    await api('catalog',200,owner,{name:'Produto inativo',kind:'product',price:1000,active:false});
+    const catalog = await api('catalog?all=1',200,owner);
+    const [service,product,inactive] = ['Corte','Pomada','Produto inativo'].map(name => catalog.find(item => item.name === name));
+    assert.deepEqual((await api('direct-sales/catalog',200,combined)).map(item => item.id),[product.id]);
+    const operation = (catalog_id,key,quantity = 1) => ({request_key:key,items:[{catalog_id,quantity}],
+      payments:[{method:'pix',amount:400 * quantity},{method:'card',amount:600 * quantity}]});
+    assert.deepEqual((await api('direct-sales/catalog',200,owner)).map(item => item.id),[product.id]);
+    await api('direct-sales/catalog',403,barber);
+    await api('direct-sales',403,barber,operation(product.id,'barber'));
+    await api('direct-sales',400,cashier,operation(service.id,'service'));
+    await api('direct-sales',400,cashier,operation(inactive.id,'inactive'));
+    await api('direct-sales',400,otherCashier,operation(product.id,'foreign'));
+    const first = operation(product.id,'first');
+    const duplicate = await Promise.all([api('direct-sales',201,cashier,first),api('direct-sales',201,cashier,first)]);
+    assert.equal(duplicate[0].id,duplicate[1].id);
+    const receipt = duplicate[0];
+    assert.deepEqual([receipt.customer,receipt.barber_id,receipt.receiver,receipt.total],['Venda direta',null,'Cássia',1000]);
+    assert.equal(receipt.payments.length,2);
+    assert.equal((await api('last-receipt',200,cashier)).customer,'Venda direta');
+    assert.match((await api('direct-sales',422,combined,operation(product.id,'combined'))).error,/Pomada.*0 unidades/);
+    assert.equal(db.prepare('SELECT count(*) AS count FROM stock_movements WHERE appointment_id = ?').get(receipt.id).count,1);
+    assert.equal((await api('appointments?view=history',200,cashier)).length,1);
+    assert.deepEqual(await api('appointments?view=history',200,otherCashier),[]);
+    const stock = (await api('catalog?all=1',200,owner)).find(item => item.id === product.id);
+    assert.equal(stock.quantity,0);
+    await api('catalog/' + product.id,200,owner,{name:product.name,price:product.price,active:true,
+      stock:{tracked:true,cost:500,quantity:0,maximum:10,minimum:1,version:stock.stock_version,allow_negative:true}},'PATCH');
+    await api('direct-sales',201,combined,operation(product.id,'combined'));
+    assert.equal((await api('stock',200,owner))[0].quantity,-1);
+    const company = await api('revenue',200,owner);
+    assert.equal(company.total,2000);
+    assert.equal(company.receipts,2);
+    assert.equal(company.averageTicket,1000);
+    assert.deepEqual(company.byPayment,{card:1200,pix:800,cash:0});
+    assert.equal((await api('revenue',200,combined)).total,0);
+    assert.deepEqual(await api('my-history',200,combined),[]);
+    assert.deepEqual(await api('appointments?view=queue',200,cashier),[]);
+    const ownerSale = await api('direct-sales',201,owner,operation(product.id,'owner'));
+    assert.equal(ownerSale.paid_by,center.owner.id);
+    await api('admin/scope',200,admin,{shop_id:center.id});
+    const adminSale = await api('direct-sales',201,scoped,operation(product.id,'platform-owner'));
+    assert.equal(adminSale.paid_by,identity.id);
+    await api('admin/leave',200,scoped,{});
+
+    await t.test('destinos em aberto e na fila só recebem lançamentos conferidos', async () => {
+      const item = {catalog_id:service.id,quantity:1};
+      const input = {customer:'João Silva',phone:'65988887777',items:[item]};
+      const match = 'appointments/match?phone=' + input.phone;
+      const open = await api('appointments',201,barber,{...input,state:'open',match_id:null});
+      const preview = await api(match,200,barber);
+      assert.deepEqual([preview.id,preview.customer,preview.barber,preview.is_open],[open.id,'João Silva','Eva',1]);
+      assert.equal((await api('appointments',201,barber,{...input,state:'open',match_id:preview.id,match_open:true})).id,open.id);
+      const current = await api('appointments/' + open.id,200,barber);
+      const pending = await api('appointments/' + open.id,200,barber,{...input,state:'pending',version:current.version,items:current.items},'PATCH');
+      assert.equal((await api(match,200,barber)).is_open,0);
+      assert.equal((await api('appointments',409,barber,{...input,match_id:open.id,match_open:true})).code,'destination_changed');
+      const appended = await api('appointments',201,barber,{...input,match_id:open.id,match_open:false});
+      await api('appointments/' + open.id + '/pay',409,cashier,{version:pending.version,method:'pix'});
+      await api('appointments/' + open.id + '/pay',200,cashier,{version:appended.version,method:'pix'});
+      assert.equal((await api('appointments',409,barber,{...input,match_id:open.id,match_open:false})).code,'destination_changed');
+      assert.equal(await api(match,200,barber),null);
+      const another = await api('appointments',201,barber,{...input,state:'open',match_id:null});
+      assert.notEqual(another.id,open.id);
+      await api('appointments/' + another.id + '/cancel',200,barber,{version:another.version,reason:'Cliente desistiu'});
+      assert.equal((await api('appointments',409,barber,{...input,match_id:another.id,match_open:true})).code,'destination_changed');
+      assert.equal(await api(match,200,barber),null);
+    });
+  });
+});
 
 test('fluxo multi-tenant do catálogo ao faturamento', async t => {
   const db = openDatabase(':memory:');
@@ -131,6 +335,13 @@ test('fluxo multi-tenant do catálogo ao faturamento', async t => {
   await t.test('faturamento por data da baixa e exclusão de produtos por barbeiro', async () => {
     const general = await api('revenue?date=2026-11-30',owner,200);
     assert.equal(general.total,15700);
+    assert.equal(general.receipts,1);
+    assert.equal(general.averageTicket,15700);
+    assert.deepEqual(general.byPayment,{card:2000,pix:13700,cash:0});
+    const emptyCompany = await api('revenue?date=2026-11-29',owner,200);
+    assert.equal(emptyCompany.receipts,0);
+    assert.equal(emptyCompany.averageTicket,0);
+    assert.deepEqual(emptyCompany.byPayment,{card:0,pix:0,cash:0});
     assert.equal(general.points.find(point => point.key === '00').total,15700);
     assert.equal((await api('revenue?date=2026-12-01',owner,200)).total,0);
     assert.equal((await api('revenue?date=2026-11-29',owner,200)).total,0);
@@ -321,6 +532,10 @@ test('fluxo multi-tenant do catálogo ao faturamento', async t => {
     assert.deepEqual(await api('last-receipt',currentCashier,200),{customer:'João',total:6500,payments:[{method:'pix',amount:6500}]});
     assert.equal(await api('last-receipt',currentOwner,200),null);
     assert.equal(await api('last-receipt',currentNorthOwner,200),null);
+    await api('logout',currentCashier,200,'POST',{});
+    await api('last-receipt',currentCashier,401);
+    const newCashierSession = await login(3);
+    assert.equal(await api('last-receipt',newCashierSession,200),null);
   });
   await t.test('atendimento em aberto fica fora do caixa até envio explícito', async () => {
     const [currentOwner,professional,currentCashier,northCashier] = await Promise.all([1,4,3,7].map(login));
@@ -384,6 +599,8 @@ test('fluxo multi-tenant do catálogo ao faturamento', async t => {
     await patch(drink,{...config,version:1});
     await patch(gel,{...config,cost:500,quantity:0,maximum:12,minimum:2});
     const saldo = product => db.prepare('SELECT quantity,version FROM product_stock WHERE shop_id=1 AND product_id=?').get(product.id);
+    const move = (product,operation,quantity,reason,cookie=currentOwner,status=200,version=saldo(product).version) =>
+      api('stock/' + product.id + '/movements',cookie,status,'POST',{operation,quantity,reason,version});
     const movements = product => db.prepare('SELECT delta,user_id,appointment_id,occurred_at FROM stock_movements WHERE shop_id=1 AND product_id=? ORDER BY id').all(product.id);
     const stock = await api('stock',currentOwner,200);
     assert.equal(stock.reduce((sum,row)=>sum+(row.quantity <= row.minimum ? (row.maximum-row.quantity)*row.cost : 0),0),13000);
@@ -431,12 +648,23 @@ test('fluxo multi-tenant do catálogo ao faturamento', async t => {
     assert.ok(!(await api('stock',currentOwner,200)).some(row=>row.id === drink.id));
     await update(directReduction,[line({id:id('Barba')},1)],'pending');
     assert.equal(saldo(drink).quantity,2);
-    await patch(drink,{...config,quantity:12,version:saldo(drink).version});
+    await patch(drink,{...config,version:saldo(drink).version},currentOwner,400);
+    await patch(drink,{...config,quantity:undefined,version:saldo(drink).version});
+    const beforeEntry = saldo(drink).version;
+    await move(drink,'entry',10,undefined,currentNorthOwner,404);
+    await move(drink,'entry',10,undefined,professional,403);
+    await move(drink,'entry',10);
+    await move(drink,'entry',10,undefined,currentOwner,409,beforeEntry);
     assert.equal(saldo(drink).quantity,12);
     assert.equal(movements(drink).at(-1).delta,10);
     assert.equal(movements(drink).at(-1).appointment_id,null);
-    await patch(drink,{...config,quantity:1,version:saldo(drink).version});
+    await move(drink,'adjustment',1,'   ',currentOwner,400);
+    await move(drink,'adjustment',1,'Contagem física');
     assert.equal(movements(drink).at(-1).delta,-11);
+    const report = await api('stock/movements?type=adjustment&product=' + drink.id,currentOwner,200);
+    assert.deepEqual(report.map(row => [row.delta,row.before,row.after,row.reason]),[['-11','12','1','Contagem física']]);
+    assert.deepEqual(await api('stock/movements?product=' + drink.id,currentNorthOwner,200),[]);
+    assert.deepEqual(await api('stock/sales?product=' + drink.id,currentOwner,200),[{name:drink.name,quantity:'1'}]);
 
     const results = await Promise.all([professional,secondBarber].map((cookie,index) =>
       request('/api/appointments',cookie,[201,422],'POST',
@@ -448,8 +676,21 @@ test('fluxo multi-tenant do catálogo ao faturamento', async t => {
     assert.equal(movements(drink).at(-1).user_id,winner.barber_id);
     assert.equal(movements(drink).at(-1).delta,-1);
 
-    await patch(drink,{...config,quantity:3,version:saldo(drink).version});
-    await patch(gel,{...config,quantity:3,version:saldo(gel).version});
+    const received = [drink,gel].map(product => ({product_id:product.id,quantity:3,version:saldo(product).version}));
+    const stale = [received[0],{...received[1],version:received[1].version - 1}];
+    await api('stock/entries',currentOwner,409,'POST',{items:stale});
+    assert.equal(saldo(drink).quantity,0);
+    assert.equal(saldo(gel).quantity,0);
+    await api('stock/entries',professional,403,'POST',{items:received});
+    await api('stock/entries',currentOwner,200,'POST',{items:received});
+    assert.equal(saldo(drink).quantity,3);
+    assert.equal(saldo(gel).quantity,3);
+    const entry = {operation:'entry',version:saldo(gel).version,quantity:1};
+    await api('stock/' + gel.id + '/movements',currentOwner,400,'POST',{...entry,cost:-1});
+    await api('stock/' + gel.id + '/movements',currentOwner,200,'POST',{...entry,cost:1234});
+    assert.equal((await api('stock',currentOwner,200)).find(row => row.id === gel.id).cost,1234);
+    await move(gel,'adjustment',3,'Restaurar saldo para o cenário de remoção');
+    assert.equal((await api('stock',currentOwner,200)).find(row => row.id === gel.id).cost,1234);
     const removable = await api('appointments',professional,201,'POST',payload([line(drink,2),line(gel,1)],{state:'open'}));
     await update(removable,[line(gel,1)],'open');
     assert.equal(saldo(drink).quantity,3);

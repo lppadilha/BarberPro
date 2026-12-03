@@ -45,7 +45,12 @@ export function revenueChart(points,granularity,money) {
     const top = 16;
     const bottom = height - 30;
     const right = width - 17;
-    ctx.font = '12px system-ui';
+    const palette = getComputedStyle(panel);
+    const color = name => palette.getPropertyValue(name).trim();
+    const axis = color('--muted');
+    const grid = color('--line');
+    const traceColor = color('--primary');
+    ctx.font = '12px "DM Sans", system-ui, sans-serif';
     const ticks = Array.from({length:5},(_,index) => axisMoney.format(index * step / 100));
     chartLeft = Math.ceil(Math.max(...ticks.map(tick => ctx.measureText(tick).width))) + 13;
     chartWidth = right - chartLeft;
@@ -56,9 +61,9 @@ export function revenueChart(points,granularity,money) {
     ctx.textBaseline = 'middle';
     ticks.forEach((tick,index) => {
       const row = y(index * step);
-      ctx.fillStyle = '#535e55';
+      ctx.fillStyle = axis;
       ctx.fillText(tick,chartLeft - 9,row);
-      ctx.strokeStyle = '#d9ded3';
+      ctx.strokeStyle = grid;
       ctx.beginPath();
       ctx.moveTo(chartLeft,row);
       ctx.lineTo(right,row);
@@ -79,8 +84,8 @@ export function revenueChart(points,granularity,money) {
     const trace = () => points.forEach((point,index) =>
       index ? ctx.lineTo(x(index),y(point.total)) : ctx.moveTo(x(index),y(point.total)));
     const fill = ctx.createLinearGradient(0,top,0,bottom);
-    fill.addColorStop(0,'#b5d1b9');
-    fill.addColorStop(1,'#f2f7ef');
+    fill.addColorStop(0,color('--accent'));
+    fill.addColorStop(1,color('--subtle'));
     ctx.beginPath();
     trace();
     ctx.lineTo(right,bottom);
@@ -90,7 +95,7 @@ export function revenueChart(points,granularity,money) {
     ctx.fill();
     ctx.beginPath();
     trace();
-    ctx.strokeStyle = '#254632';
+    ctx.strokeStyle = traceColor;
     ctx.lineWidth = 2;
     ctx.lineJoin = 'round';
     ctx.stroke();
@@ -106,8 +111,9 @@ export function revenueChart(points,granularity,money) {
     ctx.setLineDash([]);
     ctx.beginPath();
     ctx.arc(selectedX,selectedY,5,0,Math.PI * 2);
-    ctx.fillStyle = 'white';
+    ctx.fillStyle = traceColor;
     ctx.fill();
+    ctx.strokeStyle = color('--surface');
     ctx.lineWidth = 2;
     ctx.stroke();
     ctx.restore();
@@ -144,14 +150,18 @@ customElements.define('revenue-chart',class extends HTMLElement {
   watch(canvas,draw) {
     this.canvas = canvas;
     this.observer = new ResizeObserver(draw);
+    this.themeObserver = new MutationObserver(draw);
   }
 
   connectedCallback() {
-    if (this.canvas) this.observer.observe(this.canvas);
+    if (!this.canvas) return;
+    this.observer.observe(this.canvas);
+    this.themeObserver.observe(document.documentElement,{attributeFilter:['data-theme']});
   }
 
   disconnectedCallback() {
     this.observer?.disconnect();
+    this.themeObserver?.disconnect();
   }
 });
 

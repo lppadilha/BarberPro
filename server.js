@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { titleCustomerName, customerNameKey, customerPhoneKey } from './public/customer-name.js';
 import { openDatabase, transaction, hashPassword, verifyPassword } from './database.js';
@@ -22,12 +22,12 @@ const assets = {
   '/style.css': ['style.css','text/css'],
 };
 
-function fail(status, message) {
-  throw Object.assign(new Error(message), { status });
+function fail(status, message, code) {
+  throw Object.assign(new Error(message), { status,code });
 }
 
 function hasRole(user,roles) {
-  return roles.includes(user.role) || (user.can_cashier && roles.includes('cashier'));
+  return roles.includes(user.role) || (user.role === 'barber' && user.can_cashier && roles.includes('cashier'));
 }
 
 function requireRole(user, ...roles) {
@@ -131,27 +131,41 @@ function revenue(db,user,query,now) {
     }
   }
   const rows = db.prepare(`
-    SELECT a.paid_at,SUM(i.price * i.quantity) AS total FROM appointments a
+    SELECT a.paid_at,a.method,SUM(i.price * i.quantity) AS total,
+      CASE WHEN ? IS NULL THEN (
+        SELECT json_group_array(json_object('method',p.method,'amount',p.amount))
+        FROM appointment_payments p WHERE p.shop_id = a.shop_id AND p.appointment_id = a.id
+      ) END AS payment_data
+    FROM appointments a
     JOIN items i ON i.shop_id = a.shop_id AND i.appointment_id = a.id
     WHERE a.shop_id = ? AND a.paid_at >= ? AND a.paid_at < ?
-      AND (? IS NULL OR (a.barber_id = ? AND i.kind = 'service'))
-    GROUP BY a.paid_at
-  `).all(user.shop_id,start - dayMs,end + dayMs,barber,barber);
+      AND (? IS NULL OR (a.is_direct = 0 AND a.barber_id = ? AND i.kind = 'service'))
+    GROUP BY a.id
+  `).all(barber,user.shop_id,start - dayMs,end + dayMs,barber,barber);
+  const company = barber === null;
+  const byPayment = {card:0,pix:0,cash:0};
+  let receipts = 0;
   for (const row of rows) {
     const [day,hour] = dayKey(row.paid_at,user.timezone);
     if (Date.parse(day) < start || Date.parse(day) >= end) continue;
     const key = granularity === 'hour' ? hour : day.slice(0,granularity === 'year' ? 4 : granularity === 'month' ? 7 : 10);
     buckets.set(key,buckets.get(key) + row.total);
+    if (company) {
+      receipts++;
+      for (const {method,amount} of withPayments(row).payments) byPayment[method] += amount;
+    }
   }
   const points = [...buckets].map(([key,total]) => ({ key,total }));
-  return {date,period,granularity,points,total:points.reduce((sum,point) => sum + point.total,0)};
+  const total = points.reduce((sum,point) => sum + point.total,0);
+  return {date,period,granularity,points,total,
+    ...(company && {receipts,averageTicket:receipts ? Math.round(total / receipts) : 0,byPayment})};
 }
 
 function findBarber(db,user,id,assigning = false) {
   const professional = db.prepare(`
     SELECT role FROM users u WHERE shop_id = ? AND id = ? AND
       ((role IN ('barber','owner') AND (? = 0 OR deleted_at IS NULL))
-      OR (? = 0 AND EXISTS(SELECT 1 FROM appointments a WHERE a.shop_id = u.shop_id AND a.barber_id = u.id)))
+      OR (? = 0 AND EXISTS(SELECT 1 FROM appointments a WHERE a.shop_id = u.shop_id AND a.barber_id = u.id AND a.is_direct = 0)))
   `).get(user.shop_id,id,Number(assigning),Number(assigning));
   if (!professional) {
     fail(404, 'Barbeiro não encontrado.');
@@ -177,12 +191,12 @@ function withPayments(row) {
   const {payment_data,...details} = row;
   const payments = JSON.parse(payment_data);
   if (!payments.length && row.method) payments.push({method:row.method,amount:row.total});
-  return {...details,payments};
+  return {...details,...(row.is_direct && {barber_id:null,barber:null}),payments};
 }
 
 function appointment(db,user,id,since,fromCash = false) {
   const row = db.prepare(appointmentQuery + ' AND a.id = ?').get(user.shop_id,id);
-  if (!row || (fromCash && row.is_open && row.cancelled_at === null) || (!fromCash && user.role === 'barber' && row.barber_id !== user.id)) {
+  if (!row || (row.is_direct && !fromCash && !hasRole(user,['owner','cashier'])) || (fromCash && row.is_open && row.cancelled_at === null) || (!fromCash && user.role === 'barber' && row.barber_id !== user.id)) {
     fail(404, 'Atendimento não encontrado.');
   }
   row.items = db.prepare('SELECT catalog_id, name, kind, price, quantity FROM items WHERE shop_id = ? AND appointment_id = ? ORDER BY rowid')
@@ -240,11 +254,11 @@ function versionCheck(current, version) {
   if (current.version !== integer(version)) fail(409, 'O atendimento foi atualizado. Confira a versão atual antes de continuar.');
 }
 
-function stockMovement(db,user,product,delta,now,revision,appointmentId = null) {
+function stockMovement(db,user,product,delta,now,revision,appointmentId = null,operation = null,reason = null) {
   db.prepare(`
-    INSERT INTO stock_movements(shop_id,product_id,delta,occurred_at,user_id,appointment_id,revision)
-    VALUES(?,?,?,?,?,?,?)
-  `).run(user.shop_id,product,delta,now,user.id,appointmentId,revision);
+    INSERT INTO stock_movements(shop_id,product_id,delta,occurred_at,user_id,appointment_id,revision,operation,reason)
+    VALUES(?,?,?,?,?,?,?,?,?)
+  `).run(user.shop_id,product,delta,now,user.id,appointmentId,revision,operation,reason);
 }
 
 function saveStock(db,user,product,input,now) {
@@ -260,7 +274,11 @@ function saveStock(db,user,product,input,now) {
   const allowNegative = input.allow_negative ?? Boolean(current?.allow_negative);
   // A balance already below zero can be carried or corrected when disabling overdrafts.
   const lowest = allowNegative ? Number.MIN_SAFE_INTEGER : Math.min(0,previous);
-  const quantity = input.tracked ? integer(input.quantity,lowest) : previous;
+  const firstActivation = current?.maximum == null;
+  const quantity = input.tracked && firstActivation ? integer(input.quantity ?? 0,lowest) : previous;
+  if (!firstActivation && input.tracked && input.quantity !== undefined && input.quantity !== previous) {
+    fail(400,'Altere o saldo em Gestão → Estoque.');
+  }
   const maximum = input.tracked ? integer(input.maximum) : current?.maximum ?? null;
   const minimum = input.tracked ? integer(input.minimum,0,maximum) : current?.minimum ?? null;
   db.prepare(`
@@ -269,7 +287,78 @@ function saveStock(db,user,product,input,now) {
     ON CONFLICT(shop_id,product_id) DO UPDATE SET tracked=excluded.tracked,cost=excluded.cost,
       quantity=excluded.quantity,maximum=excluded.maximum,minimum=excluded.minimum,version=excluded.version,allow_negative=excluded.allow_negative
   `).run(user.shop_id,product,Number(input.tracked),cost,quantity,maximum,minimum,version + 1,Number(allowNegative));
-  if (quantity !== previous) stockMovement(db,user,product,BigInt(quantity) - BigInt(previous),now,version + 1);
+  if (quantity !== previous) stockMovement(db,user,product,BigInt(quantity) - BigInt(previous),now,version + 1,null,'initial');
+}
+
+function changeStockBalance(db,user,id,body,now) {
+  requireRole(user,'owner');
+  const operation = body.operation;
+  if (!['entry','adjustment'].includes(operation)) fail(400,'Selecione uma operação de estoque.');
+  const reason = operation === 'adjustment' ? label(body.reason,'o motivo do ajuste',240) : null;
+  const cost = operation === 'entry' && body.cost != null ? integer(body.cost,0,100000000) : null;
+  return transaction(db,() => {
+    const stock = db.prepare(`
+      SELECT s.quantity,s.version,s.allow_negative FROM product_stock s
+      JOIN catalog c ON c.shop_id = s.shop_id AND c.id = s.product_id
+      WHERE s.shop_id = ? AND s.product_id = ? AND s.tracked = 1 AND c.deleted_at IS NULL
+    `).get(user.shop_id,id);
+    if (!stock) fail(404,'Produto com controle de estoque não encontrado.');
+    if (integer(body.version,0) !== stock.version) fail(409,'O estoque mudou. Volte à lista e confira o saldo atual.');
+    const quantity = operation === 'entry' ? integer(stock.quantity + integer(body.quantity),Number.MIN_SAFE_INTEGER)
+      : integer(body.quantity,stock.allow_negative ? Number.MIN_SAFE_INTEGER : Math.min(0,stock.quantity));
+    if (quantity === stock.quantity) fail(400,'Informe um saldo diferente do atual.');
+    db.prepare('UPDATE product_stock SET quantity = ?,cost = coalesce(?,cost),version = version + 1 WHERE shop_id = ? AND product_id = ?')
+      .run(quantity,cost,user.shop_id,id);
+    stockMovement(db,user,id,BigInt(quantity) - BigInt(stock.quantity),now,stock.version + 1,null,operation,reason);
+    return {quantity};
+  });
+}
+
+function stockReport(db,user,query,now,sales) {
+  requireRole(user,'owner');
+  const {start,end} = reportPeriod(user,query,now);
+  const product = query.has('product') ? integer(Number(query.get('product'))) : null;
+  const inPeriod = time => {
+    const day = Date.parse(dayKey(time,user.timezone)[0]);
+    return day >= start && day < end;
+  };
+  if (sales) {
+    const totals = new Map();
+    const rows = db.prepare(`
+      SELECT i.catalog_id,i.name,i.quantity,a.paid_at FROM items i
+      JOIN appointments a ON a.shop_id = i.shop_id AND a.id = i.appointment_id
+      WHERE i.shop_id = ? AND i.kind = 'product' AND (? IS NULL OR i.catalog_id = ?)
+        AND a.paid_at >= ? AND a.paid_at < ? ORDER BY a.paid_at DESC,a.id DESC
+    `).all(user.shop_id,product,product,start - dayMs,end + dayMs);
+    for (const row of rows) {
+      if (!inPeriod(row.paid_at)) continue;
+      if (!totals.has(row.catalog_id)) totals.set(row.catalog_id,{name:row.name,quantity:0n});
+      totals.get(row.catalog_id).quantity += BigInt(row.quantity);
+    }
+    return [...totals.values()].sort((a,b) => compareName(a.name,b.name))
+      .map(row => ({...row,quantity:String(row.quantity)}));
+  }
+  const type = query.get('type');
+  const balances = new Map();
+  const result = [];
+  const rows = db.prepare(`
+    SELECT m.id,m.product_id,m.appointment_id,m.operation,m.reason,m.occurred_at,
+      CAST(m.delta AS TEXT) AS delta,s.quantity,c.name,u.name AS operator
+    FROM stock_movements m JOIN product_stock s ON s.shop_id = m.shop_id AND s.product_id = m.product_id
+    JOIN catalog c ON c.shop_id = m.shop_id AND c.id = m.product_id
+    JOIN users u ON u.shop_id = m.shop_id AND u.id = m.user_id
+    WHERE m.shop_id = ? AND (? IS NULL OR m.product_id = ?) ORDER BY m.id DESC
+  `).iterate(user.shop_id,product,product);
+  for (const {quantity,operation,...row} of rows) {
+    const after = balances.get(row.product_id) ?? BigInt(quantity);
+    const before = after - BigInt(row.delta);
+    balances.set(row.product_id,before);
+    const kind = operation ?? (row.appointment_id === null ? 'legacy' : before > after ? 'debit' : 'return');
+    if ((!type || kind === type) && inPeriod(row.occurred_at)) {
+      result.push({...row,type:kind,before:String(before),after:String(after)});
+    }
+  }
+  return result;
 }
 
 function adjustAppointmentStock(db,user,id,revision,now,previous,lines) {
@@ -309,7 +398,7 @@ function matchingAppointment(db,user,barber,phone) {
   const candidates = db.prepare(`
     SELECT a.id,a.phone,a.customer_id,c.phone_digits FROM appointments a
     LEFT JOIN customers c ON c.shop_id = a.shop_id AND c.id = a.customer_id
-    WHERE a.shop_id = ? AND a.barber_id = ? AND a.paid_at IS NULL
+    WHERE a.shop_id = ? AND a.barber_id = ? AND a.paid_at IS NULL AND a.is_direct = 0
       AND NOT EXISTS(SELECT 1 FROM appointment_cancellations cxl WHERE cxl.shop_id = a.shop_id AND cxl.appointment_id = a.id)
       AND (c.phone_digits = ? OR a.customer_id IS NULL)
     ORDER BY a.is_open,a.id DESC
@@ -335,16 +424,20 @@ function saveAppointment(db,user,body,id,now) {
     const editing = id !== null;
     let current = editing ? appointment(db,user,id) : null;
     if (editing) versionCheck(current,body.version);
-    const barber = current?.barber_id ?? (user.role === 'owner' ? integer(body.barber_id ?? user.id) : user.id);
+    const barber = current?.barber_id ?? (user.role === 'owner' ? integer(body.barber_id ?? user.principal_id ?? user.id) : user.id);
     if (user.role === 'barber' && body.barber_id != null && body.barber_id !== user.id) {
       fail(403,'Você só pode lançar atendimentos em seu nome.');
     }
     const professional = findBarber(db,user,barber,!editing);
-    if (!editing && professional.role === 'owner' && barber !== user.id) fail(404,'Barbeiro não encontrado.');
+    if (!editing && professional.role === 'owner' && barber !== (user.principal_id ?? user.id)) fail(404,'Barbeiro não encontrado.');
     const customer = titleCustomerName(label(body.customer,'o nome do cliente').replace(/\s+/g,' '));
     const phone = label(body.phone,'o telefone do cliente',30);
     if (!/^[\d\s()+.-]+$/.test(phone) || phone.replace(/\D/g,'').length < 8) fail(400,'Informe um telefone válido.');
     if (!editing) current = matchingAppointment(db,user,barber,customerPhoneKey(phone));
+    if (!editing && Object.hasOwn(body,'match_id') && (body.match_id !== (current?.id ?? null) ||
+        (current && body.match_open !== undefined && body.match_open !== Boolean(current.is_open)))) {
+      fail(409,'O atendimento de destino mudou. Confira antes de salvar.','destination_changed');
+    }
     const appending = !editing && current !== null;
     if (appending) id = current.id;
     const state = body.state === undefined ? (editing && current.is_open ? 'open' : 'pending') : body.state;
@@ -445,7 +538,7 @@ function appointmentHistory(db,user,query,now,{own = false,professional = null} 
   return db.prepare(appointmentQuery + `
     AND coalesce(a.paid_at,cancellation.cancelled_at) >= ?
     AND coalesce(a.paid_at,cancellation.cancelled_at) < ?
-    AND (? IS NULL OR (a.barber_id = ? AND (? = 0 OR a.paid_at IS NOT NULL OR cancellation.user_id = ?)))
+    AND (? IS NULL OR (a.is_direct = 0 AND a.barber_id = ? AND (? = 0 OR a.paid_at IS NOT NULL OR cancellation.user_id = ?)))
     ORDER BY coalesce(a.paid_at,cancellation.cancelled_at) DESC, a.id DESC
   `).all(user.shop_id,start - dayMs,end + dayMs,barber,barber,Number(own),barber).filter(row => {
     const day = Date.parse(dayKey(row.paid_at ?? row.cancelled_at,user.timezone)[0]);
@@ -454,7 +547,17 @@ function appointmentHistory(db,user,query,now,{own = false,professional = null} 
   }).map(withPayments);
 }
 
-function getApi(db,user,path,query,now) {
+function getApi(db,user,path,query,now,sessionKey) {
+  if (path === '/api/direct-sales/catalog') {
+    requireRole(user,'owner','cashier');
+    return db.prepare(`
+      SELECT c.id,c.name,c.price,coalesce(s.tracked,0) AS tracked,s.quantity AS stock_quantity,
+        coalesce(s.allow_negative,0) AS allow_negative
+      FROM catalog c LEFT JOIN product_stock s ON s.shop_id = c.shop_id AND s.product_id = c.id
+      WHERE c.shop_id = ? AND c.active = 1 AND c.kind = 'product' AND c.deleted_at IS NULL
+      ORDER BY c.name COLLATE NOCASE,c.id
+    `).all(user.shop_id);
+  }
   if (path === '/api/customers') {
     requireRole(user,'owner','barber');
     const search = customerNameKey((query.get('q') || '').slice(0,120));
@@ -479,16 +582,16 @@ function getApi(db,user,path,query,now) {
   if (path === '/api/users') {
     requireRole(user,'owner');
     return db.prepare(`
-      SELECT id,name,phone,role,can_cashier,CASE WHEN email NOT LIKE 'phone:%' THEN email END AS login
-      FROM users WHERE shop_id = ? AND deleted_at IS NULL ORDER BY name COLLATE NOCASE,id
+      SELECT id,name,phone,role,can_cashier,EXISTS(SELECT 1 FROM shop_principals WHERE user_id = users.id) AS principal,CASE WHEN email NOT LIKE 'phone:%' THEN email END AS login
+      FROM users WHERE shop_id = ? AND deleted_at IS NULL AND id NOT IN (SELECT user_id FROM platform_shop_actors) ORDER BY name COLLATE NOCASE,id
     `).all(user.shop_id);
   }
   if (path === '/api/barbers') {
     requireRole(user,'owner');
     const barbers = db.prepare(`
-      SELECT id,name,role,deleted_at IS NULL AS active FROM users u WHERE shop_id = ?
+      SELECT id,name,role,deleted_at IS NULL AS active FROM users u WHERE shop_id = ? AND id NOT IN (SELECT user_id FROM platform_shop_actors)
         AND ((deleted_at IS NULL AND role IN ('barber','owner'))
-           OR EXISTS(SELECT 1 FROM appointments a WHERE a.shop_id = u.shop_id AND a.barber_id = u.id))
+           OR EXISTS(SELECT 1 FROM appointments a WHERE a.shop_id = u.shop_id AND a.barber_id = u.id AND a.is_direct = 0))
       ORDER BY name,id
     `).all(user.shop_id);
     if (query.get('rank') !== 'today') return barbers;
@@ -513,11 +616,18 @@ function getApi(db,user,path,query,now) {
   if (path === '/api/stock') {
     requireRole(user,'owner');
     return db.prepare(`
-      SELECT c.id,c.name,s.cost,s.quantity,s.maximum,s.minimum
+      SELECT c.id,c.name,s.cost,s.quantity,s.maximum,s.minimum,s.version,s.allow_negative
       FROM product_stock s JOIN catalog c ON c.shop_id = s.shop_id AND c.id = s.product_id
       WHERE s.shop_id = ? AND s.tracked = 1 AND c.kind = 'product' AND c.deleted_at IS NULL
       ORDER BY c.name COLLATE NOCASE,c.id
     `).all(user.shop_id);
+  }
+  if (path === '/api/stock/movements' || path === '/api/stock/sales') {
+    return stockReport(db,user,query,now,path.endsWith('/sales'));
+  }
+  if (path === '/api/stock/products') {
+    requireRole(user,'owner');
+    return db.prepare("SELECT id,name FROM catalog WHERE shop_id = ? AND kind = 'product' ORDER BY name COLLATE NOCASE,id").all(user.shop_id);
   }
   if (path === '/api/catalog') {
     requireRole(user,'owner','barber');
@@ -557,8 +667,11 @@ function getApi(db,user,path,query,now) {
   if (path === '/api/revenue') return revenue(db,user,query,now);
   if (path === '/api/last-receipt') {
     requireRole(user,'owner','cashier');
-    const row = db.prepare(appointmentQuery + ' AND a.paid_by = ? AND a.paid_at IS NOT NULL ORDER BY a.paid_at DESC,a.id DESC LIMIT 1')
-      .get(user.shop_id,user.id);
+    const row = db.prepare(appointmentQuery + `
+      AND a.paid_by = ? AND a.paid_at IS NOT NULL AND a.id = (
+        SELECT appointment_id FROM session_receipts WHERE session_token = ? AND shop_id = a.shop_id
+      )
+    `).get(user.shop_id,user.id,sessionKey);
     if (!row) return null;
     const {customer,total,payments} = withPayments(row);
     return {customer,total,payments};
@@ -569,9 +682,9 @@ function getApi(db,user,path,query,now) {
     if (phone.length < 8) return null;
     const barber = user.role === 'owner' ? integer(Number(query.get('barber'))) : user.id;
     const professional = findBarber(db,user,barber,true);
-    if (professional.role === 'owner' && barber !== user.id) fail(404,'Barbeiro não encontrado.');
+    if (professional.role === 'owner' && barber !== (user.principal_id ?? user.id)) fail(404,'Barbeiro não encontrado.');
     const matched = matchingAppointment(db,user,barber,phone);
-    return matched ? {is_open:matched.is_open,items:matched.items} : null;
+    return matched ? {id:matched.id,customer:matched.customer,barber:matched.barber,is_open:matched.is_open,items:matched.items} : null;
   }
   if (path === '/api/appointments') {
     const view = query.get('view') || 'own';
@@ -626,21 +739,25 @@ function createUser(db,user,body) {
   return transaction(db,() => {
     checkCollaboratorPhone(db,phone);
     const password = randomBytes(12).toString('base64url');
-    db.prepare('INSERT INTO users(shop_id,name,email,password,role,phone,can_cashier) VALUES(?,?,?,?,?,?,?)')
-      .run(user.shop_id,name,'phone:' + randomBytes(16).toString('hex'),hashPassword(password),role,phone,canCashier);
-    return {name,phone,password};
+    const id = db.prepare('INSERT INTO users(shop_id,name,email,password,role,phone,can_cashier) VALUES(?,?,?,?,?,?,?)')
+      .run(user.shop_id,name,'phone:' + randomBytes(16).toString('hex'),hashPassword(password),role,phone,canCashier).lastInsertRowid;
+    if (role === 'owner') db.prepare('INSERT OR IGNORE INTO shop_principals(shop_id,user_id) VALUES(?,?)').run(user.shop_id,id);
+    return {id,name,phone,password};
   });
 }
 
 function changeUser(db,user,id,body,remove,now) {
   requireRole(user,'owner');
   return transaction(db,() => {
-    const target = db.prepare('SELECT id,email,role FROM users WHERE shop_id = ? AND id = ? AND deleted_at IS NULL').get(user.shop_id,id);
+    const target = db.prepare('SELECT id,email,role FROM users WHERE shop_id = ? AND id = ? AND deleted_at IS NULL AND id NOT IN (SELECT user_id FROM platform_shop_actors)').get(user.shop_id,id);
     if (!target) fail(404,'Colaborador não encontrado.');
+    if (db.prepare('SELECT 1 FROM shop_principals WHERE shop_id = ? AND user_id = ?').get(user.shop_id,id)) {
+      fail(403,'O dono principal é protegido.');
+    }
     const fields = remove ? null : collaboratorFields(body,target.email.startsWith('phone:'));
     if (!remove) checkCollaboratorPhone(db,fields.phone,id);
     if (target.role === 'owner' && (remove || fields.role !== 'owner') &&
-        !db.prepare("SELECT 1 FROM users WHERE shop_id = ? AND role = 'owner' AND deleted_at IS NULL AND id <> ?").get(user.shop_id,id)) {
+        !db.prepare("SELECT 1 FROM users WHERE shop_id = ? AND role = 'owner' AND deleted_at IS NULL AND id <> ? AND id NOT IN (SELECT user_id FROM platform_shop_actors)").get(user.shop_id,id)) {
       fail(409,'A barbearia precisa ter pelo menos um dono ativo.');
     }
     if (remove) {
@@ -654,7 +771,74 @@ function changeUser(db,user,id,body,remove,now) {
   });
 }
 
-function writeApi(db,user,method,path,body,now) {
+function rememberReceipt(db,user,sessionKey,id,now) {
+  db.prepare('DELETE FROM session_receipts WHERE recorded_at <= ?').run(now - sessionLifetime);
+  db.prepare(`
+    INSERT INTO session_receipts(session_token,shop_id,appointment_id,recorded_at) VALUES(?,?,?,?)
+    ON CONFLICT(session_token,shop_id) DO UPDATE SET appointment_id=excluded.appointment_id,recorded_at=excluded.recorded_at
+  `).run(sessionKey,user.shop_id,id,now);
+}
+
+function directSale(db,user,body,now,sessionKey) {
+  requireRole(user,'owner','cashier');
+  const key = 'direct:' + label(body.request_key,'a identificação da venda',100);
+  const fingerprint = digest(JSON.stringify([body.items,body.payments,body.method]));
+  return transaction(db,() => {
+    const existing = db.prepare('SELECT appointment_id,fingerprint FROM appointment_requests WHERE shop_id = ? AND user_id = ? AND request_key = ?')
+      .get(user.shop_id,user.id,key);
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) fail(409,'Esta venda já foi registrada.');
+      return appointment(db,user,existing.appointment_id,undefined,true);
+    }
+    if (!Array.isArray(body.items) || !body.items.length || body.items.length > 100) fail(400,'Selecione de 1 a 100 produtos.');
+    const seen = new Set();
+    const product = db.prepare(`
+      SELECT c.name,c.price,c.kind,coalesce(s.tracked,0) AS tracked FROM catalog c
+      LEFT JOIN product_stock s ON s.shop_id = c.shop_id AND s.product_id = c.id
+      WHERE c.shop_id = ? AND c.id = ? AND c.kind = 'product' AND c.active = 1 AND c.deleted_at IS NULL
+    `);
+    const lines = body.items.map(item => {
+      const catalogId = integer(item?.catalog_id);
+      if (seen.has(catalogId)) fail(400,'Cada produto deve aparecer uma vez.');
+      seen.add(catalogId);
+      const saved = product.get(user.shop_id,catalogId);
+      if (!saved) fail(400,'Selecione produtos ativos desta barbearia.');
+      if (item.expected_price !== undefined && item.expected_price !== saved.price) fail(409,'O preço mudou. Confira o catálogo.');
+      return {...saved,catalogId,quantity:integer(item.quantity,1,saved.tracked ? Number.MAX_SAFE_INTEGER : 999)};
+    });
+    const total = integer(lines.reduce((sum,item) => sum + item.price * item.quantity,0),0);
+    const payments = paymentParts(body,total);
+    const id = db.prepare(`
+      INSERT INTO appointments(shop_id,barber_id,customer,phone,created_at,paid_at,paid_by,method,is_direct)
+      VALUES(?,?,?,'',?,?,?,?,1)
+    `).run(user.shop_id,user.id,'Venda direta',now,now,user.id,payments[0].method).lastInsertRowid;
+    const insert = db.prepare('INSERT INTO items(shop_id,appointment_id,catalog_id,kind,name,price,quantity) VALUES(?,?,?,?,?,?,?)');
+    for (const item of lines) insert.run(user.shop_id,id,item.catalogId,item.kind,item.name,item.price,item.quantity);
+    adjustAppointmentStock(db,user,id,1,now,new Map(),lines);
+    const pay = db.prepare('INSERT INTO appointment_payments(shop_id,appointment_id,method,amount) VALUES(?,?,?,?)');
+    for (const part of payments) pay.run(user.shop_id,id,part.method,part.amount);
+    db.prepare('INSERT INTO appointment_requests(shop_id,user_id,request_key,fingerprint,appointment_id) VALUES(?,?,?,?,?)')
+      .run(user.shop_id,user.id,key,fingerprint,id);
+    rememberReceipt(db,user,sessionKey,id,now);
+    return appointment(db,user,id,undefined,true);
+  });
+}
+
+function writeApi(db,user,method,path,body,now,sessionKey) {
+  if (path === '/api/stock/entries' && method === 'POST') {
+    requireRole(user,'owner');
+    if (!Array.isArray(body.items) || !body.items.length || body.items.length > 100) {
+      fail(400,'Selecione de 1 a 100 produtos.');
+    }
+    const ids = body.items.map(item => integer(item?.product_id));
+    if (new Set(ids).size !== ids.length) fail(400,'Selecione cada produto uma única vez.');
+    return transaction(db,() => body.items.map((item,index) => ({
+      product_id:ids[index],...changeStockBalance(db,user,ids[index],{...item,operation:'entry'},now),
+    })));
+  }
+  const stock = path.match(/^\/api\/stock\/(\d+)\/movements$/);
+  if (stock && method === 'POST') return changeStockBalance(db,user,integer(Number(stock[1])),body,now);
+  if (method === 'POST' && path === '/api/direct-sales') return directSale(db,user,body,now,sessionKey);
   if (method === 'POST' && path === '/api/users') return createUser(db,user,body);
   const collaborator = path.match(/^\/api\/users\/(\d+)$/);
   if (collaborator && (method === 'PATCH' || method === 'DELETE')) {
@@ -713,6 +897,7 @@ function writeApi(db,user,method,path,body,now) {
         for (const part of payments) insert.run(user.shop_id,id,part.method,part.amount);
         db.prepare('UPDATE appointments SET paid_at = ?, paid_by = ?, method = ?, version = version + 1 WHERE shop_id = ? AND id = ?')
           .run(now,user.id,payments[0].method,user.shop_id,id);
+        rememberReceipt(db,user,sessionKey,id,now);
         return appointment(db,user,id,undefined,true);
       });
     }
@@ -720,7 +905,135 @@ function writeApi(db,user,method,path,body,now) {
   fail(404,'Operação não encontrada.');
 }
 
-export function createApp(db = openDatabase(), clock = Date.now) {
+function platformApi(db,session,method,path,body,now) {
+  if (method === 'GET' && path === '/api/admin/shops') {
+    return db.prepare(`
+      SELECT s.id,s.name,u.name AS owner,u.phone FROM shops s
+      LEFT JOIN shop_principals p ON p.shop_id = s.id LEFT JOIN users u ON u.id = p.user_id
+      ORDER BY s.name COLLATE NOCASE,s.id
+    `).all();
+  }
+  if (method === 'POST' && path === '/api/admin/shops') return transaction(db,() => {
+    const name = label(body.name,'o nome da barbearia');
+    const timezone = body.timezone ?? 'America/Cuiaba';
+    if (typeof timezone !== 'string' || !timezone.length || timezone.length > 100) fail(400,'Informe um fuso horário válido.');
+    try { new Intl.DateTimeFormat('pt-BR',{timeZone:timezone}); }
+    catch { fail(400,'Informe um fuso horário válido.'); }
+    const shopId = db.prepare('INSERT INTO shops(name,timezone) VALUES(?,?)').run(name,timezone).lastInsertRowid;
+    const owner = createUser(db,{role:'owner',shop_id:shopId},{...body.owner,roles:['owner']});
+    auditPlatform(db,session.admin_id,shopId,method,path,now);
+    return {id:shopId,owner};
+  });
+  if (method === 'POST' && path === '/api/admin/scope') return transaction(db,() => {
+    const shop = integer(body.shop_id);
+    if (!db.prepare('SELECT 1 FROM shops WHERE id = ?').get(shop)) fail(404,'Barbearia não encontrada.');
+    if (!db.prepare('SELECT 1 FROM platform_shop_actors WHERE admin_id = ? AND shop_id = ?').get(session.admin_id,shop)) {
+      const id = db.prepare("INSERT INTO users(shop_id,name,email,password,role) VALUES(?,?,?,?,'owner')")
+        .run(shop,'Administração · ' + session.identity,'platform:' + randomBytes(32).toString('hex'),dummyPassword).lastInsertRowid;
+      db.prepare('INSERT INTO platform_shop_actors(admin_id,shop_id,user_id) VALUES(?,?,?)').run(session.admin_id,shop,id);
+    }
+    db.prepare('UPDATE platform_sessions SET shop_id = ? WHERE token = ?').run(shop,session.token);
+    auditPlatform(db,session.admin_id,shop,method,path,now);
+    return {ok:true};
+  });
+  if (method === 'POST' && path === '/api/admin/leave') {
+    db.prepare('UPDATE platform_sessions SET shop_id = NULL WHERE token = ?').run(session.token);
+    return {ok:true};
+  }
+  if (method === 'POST' && path === '/api/admin/logout') {
+    db.prepare('DELETE FROM platform_sessions WHERE token = ?').run(session.token);
+    return {ok:true};
+  }
+  fail(404,'Operação não encontrada.');
+}
+
+function auditPlatform(db,admin,shop,method,path,now) {
+  db.prepare('INSERT INTO platform_activity(admin_id,shop_id,method,path,occurred_at) VALUES(?,?,?,?,?)')
+    .run(admin,shop,method,path,now);
+}
+
+const resetWindow = 60 * 60 * 1000;
+const resetLifetime = 10 * 60 * 1000;
+const resetSecret = randomBytes(32);
+const resetHash = (token,code) => createHmac('sha256',resetSecret).update(token + ':' + code).digest('hex');
+
+function resetDelivery() {
+  const endpoint = process.env.BARBERPRO_SMS_URL;
+  const token = process.env.BARBERPRO_SMS_TOKEN;
+  if (endpoint && token && new URL(endpoint).protocol === 'https:') return async (to,code) => {
+    const response = await fetch(endpoint,{
+      method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
+      headers:{'Content-Type':'application/json',Authorization:'Bearer ' + token},
+      body:JSON.stringify({to,message:'BarberPro: seu código de recuperação é ' + code + '. Válido por 10 minutos.'}),
+    });
+    if (response.body) await response.body.cancel();
+    if (!response.ok) throw new Error('Falha na entrega do SMS.');
+  };
+  if (process.env.NODE_ENV !== 'production' && process.env.BARBERPRO_SMS_MODE === 'console') {
+    return (_to,code) => console.log('BarberPro: código de recuperação local ' + code);
+  }
+  return null;
+}
+
+function resetRequest(db,body,ip,now,deliverResetCode) {
+  const identifier = label(body.identifier ?? body.phone,'o usuário, e-mail ou telefone',254).toLowerCase();
+  const digits = /^[\d\s()+.-]+$/.test(identifier) ? identifier.replace(/\D/g,'') : '';
+  const phone = digits.length >= 12 && digits.startsWith('55') ? digits.slice(2) : digits;
+  if (!deliverResetCode) fail(503,'A recuperação por SMS está indisponível no momento.');
+  const ticket = randomBytes(32).toString('hex');
+  const token = digest(ticket);
+  const ipKey = digest(ip ?? 'unknown');
+  const code = String(randomInt(1000000)).padStart(6,'0');
+  const account = transaction(db,() => {
+    db.prepare('DELETE FROM password_resets WHERE created_at <= ?').run(now - resetWindow);
+    const target = db.prepare(`
+      SELECT id,phone FROM users WHERE deleted_at IS NULL
+        AND ((email NOT LIKE 'phone:%' AND email = ?) OR phone = ?)
+        AND id NOT IN (SELECT user_id FROM platform_shop_actors) AND (? = 0 OR email NOT IN (?,?,?))
+    `).get(identifier,/^\d{10,11}$/.test(phone) ? phone : null,Number(process.env.NODE_ENV === 'production'),...demoLogins);
+    const recipient = /^\d{10,11}$/.test(target?.phone ?? '') ? target : null;
+    const key = digest(recipient?.phone ?? (phone || identifier));
+    const count = column => db.prepare('SELECT count(*) AS count FROM password_resets WHERE ' + column + ' = ?')
+      .get(column === 'phone_key' ? key : ipKey).count;
+    if (count('phone_key') >= 3 || count('ip_key') >= 20) fail(429,'Muitas solicitações. Tente novamente mais tarde.');
+    db.prepare('INSERT INTO password_resets(token,user_id,phone_key,ip_key,code_hash,created_at) VALUES(?,?,?,?,?,?)')
+      .run(token,recipient?.id ?? null,key,ipKey,resetHash(token,code),now);
+    return recipient;
+  });
+  if (account) setImmediate(async () => {
+    try { await deliverResetCode('+55' + account.phone,code); }
+    catch { console.error('O serviço de SMS não entregou um código de recuperação.'); }
+  });
+  return {ticket,maskedPhone:account ? '*********' + account.phone.slice(-2) : null};
+}
+
+function resetPassword(db,body,now) {
+  if (typeof body.ticket !== 'string' || !/^[a-f0-9]{64}$/.test(body.ticket) ||
+      typeof body.code !== 'string' || !/^\d{6}$/.test(body.code)) fail(400,'Informe o código de 6 dígitos.');
+  if (typeof body.password !== 'string' || body.password.length < 12 || body.password.length > 256) {
+    fail(400,'Use uma nova senha de 12 a 256 caracteres.');
+  }
+  const token = digest(body.ticket);
+  const success = transaction(db,() => {
+    const row = db.prepare(`
+      SELECT r.*,u.phone FROM password_resets r
+      LEFT JOIN users u ON u.id = r.user_id AND u.deleted_at IS NULL
+      WHERE r.token = ? AND r.created_at > ? AND r.attempts < 5
+    `).get(token,now - resetLifetime);
+    if (!row) return false;
+    db.prepare('UPDATE password_resets SET attempts = attempts + 1 WHERE token = ?').run(token);
+    if (!timingSafeEqual(Buffer.from(row.code_hash),Buffer.from(resetHash(token,body.code))) ||
+        !row.phone || digest(row.phone) !== row.phone_key) return false;
+    db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashPassword(body.password),row.user_id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.user_id);
+    db.prepare('UPDATE password_resets SET attempts = 5 WHERE user_id = ?').run(row.user_id);
+    return true;
+  });
+  if (!success) fail(400,'Código inválido ou expirado. Confira o código ou solicite outro.');
+  return {ok:true};
+}
+
+export function createApp(db = openDatabase(), clock = Date.now, deliverResetCode = resetDelivery()) {
   return createServer(async (req,res) => {
     res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Referrer-Policy','same-origin');
@@ -734,8 +1047,8 @@ export function createApp(db = openDatabase(), clock = Date.now) {
       res.writeHead(200,{'Content-Type':type + '; charset=utf-8'});
       res.end(readFileSync(new URL('./public/' + file,import.meta.url)));
     };
-    const cookie = (value,age) => res.setHeader('Set-Cookie',
-      'barberpro=' + value + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + age
+    const cookie = (value,age,name = 'barberpro') => res.setHeader('Set-Cookie',
+      name + '=' + value + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + age
       + (process.env.NODE_ENV === 'production' ? '; Secure' : ''));
     try {
       const { pathname: path,searchParams } = new URL(req.url,'http://localhost');
@@ -743,13 +1056,87 @@ export function createApp(db = openDatabase(), clock = Date.now) {
       const now = clock();
       if (method === 'GET' && Object.hasOwn(assets,path)) return serve(assets[path]);
       const token = req.headers.cookie?.match(/(?:^|;\s*)barberpro=([a-f0-9]{64})(?:;|$)/)?.[1];
-      const sessionUser = () => token && db.prepare(`
+      const platformToken = req.headers.cookie?.match(/(?:^|;\s*)barberpro_platform=([a-f0-9]{64})(?:;|$)/)?.[1];
+      const platformSession = () => platformToken && db.prepare(`
+        SELECT t.*,coalesce(nullif(a.email,''),a.username) AS identity
+        FROM platform_sessions t JOIN platform_admins a ON a.id = t.admin_id
+        WHERE t.token = ? AND t.expires > ? AND (? = 0 OR a.local_only = 0)
+      `).get(digest(platformToken),now,Number(process.env.NODE_ENV === 'production'));
+      const loginPlatform = (login,password) => {
+        const account = db.prepare(`
+          SELECT id,password FROM platform_admins
+          WHERE (email = ? OR username = ?) AND (? = 0 OR local_only = 0)
+        `).get(login,login,Number(process.env.NODE_ENV === 'production'));
+        if (typeof password !== 'string' || !password.length || password.length > 256 ||
+            !verifyPassword(password,account?.password || dummyPassword) || !account) {
+          fail(401,'Usuário, e-mail ou senha inválidos.');
+        }
+        const secret = randomBytes(32).toString('hex');
+        transaction(db,() => {
+          db.prepare('DELETE FROM platform_sessions WHERE expires <= ? OR token = ?').run(now,platformToken ? digest(platformToken) : '');
+          db.prepare('INSERT INTO platform_sessions(token,admin_id,expires) VALUES(?,?,?)')
+            .run(digest(secret),account.id,now + sessionLifetime);
+        });
+        cookie(secret,sessionLifetime / 1000,'barberpro_platform');
+        return json(200,{ok:true,platform:true});
+      };
+      if (method === 'GET' && path === '/admin') {
+        if (platformSession()) return serve(['index.html','text/html']);
+        res.writeHead(302,{Location:'/admin/login'});
+        return res.end();
+      }
+      if (method === 'GET' && path === '/admin/login') return serve(['index.html','text/html']);
+      if (path.startsWith('/api/admin/')) {
+        if (method === 'POST' && path === '/api/admin/login') {
+          const {identifier,email,password} = await readBody(req);
+          const login = label(identifier ?? email,'o usuário ou e-mail',254).toLowerCase();
+          return loginPlatform(login,password);
+        }
+        if (!platformSession()) fail(401,'Entre na administração da plataforma.');
+        const body = method === 'GET' ? null : await readBody(req);
+        const session = platformSession();
+        if (!session) fail(401,'Entre na administração da plataforma.');
+        if (path === '/api/admin/leave') {
+          const actor = db.prepare('SELECT user_id FROM platform_shop_actors WHERE admin_id = ? AND shop_id = ?')
+            .get(session.admin_id,session.shop_id);
+          if (!actor || req.headers['x-barberpro-scope'] !== session.shop_id + ':' + actor.user_id) {
+            fail(409,'A sessão da barbearia mudou. Reabra a página antes de continuar.');
+          }
+        }
+        const result = platformApi(db,session,method,path,body,now);
+        if (path === '/api/admin/logout') cookie('',0,'barberpro_platform');
+        return json(method === 'POST' && path === '/api/admin/shops' ? 201 : 200,result);
+      }
+      const sessionUser = () => {
+        const scope = platformSession();
+        if (scope?.shop_id) return db.prepare(`
+          SELECT u.id,u.name,u.role,u.can_cashier,u.shop_id,s.name AS shop,s.timezone,
+            p.user_id AS principal_id,a.admin_id AS platform_admin_id
+          FROM platform_shop_actors a JOIN users u ON u.shop_id = a.shop_id AND u.id = a.user_id
+          JOIN shops s ON s.id = a.shop_id LEFT JOIN shop_principals p ON p.shop_id = a.shop_id
+          WHERE a.admin_id = ? AND a.shop_id = ?
+        `).get(scope.admin_id,scope.shop_id);
+        return token && db.prepare(`
         SELECT u.id,u.name,u.role,u.can_cashier,u.shop_id,s.name AS shop,s.timezone FROM sessions t
         JOIN users u ON u.id = t.user_id JOIN shops s ON s.id = u.shop_id
         WHERE t.token = ? AND t.expires > ? AND u.deleted_at IS NULL AND (? = 0 OR u.email NOT IN (?,?,?))
-      `).get(digest(token),now,Number(process.env.NODE_ENV === 'production'),...demoLogins);
+        `).get(digest(token),now,Number(process.env.NODE_ENV === 'production'),...demoLogins);
+      };
+      const checkScope = (account,requireScope = false) => {
+        const scope = req.headers['x-barberpro-scope'];
+        if ((scope !== undefined || (requireScope && account.platform_admin_id)) &&
+            scope !== account.shop_id + ':' + account.id) {
+          fail(409,'A sessão da barbearia mudou. Reabra a página antes de continuar.');
+        }
+      };
       const user = sessionUser();
       if (method === 'GET' && path === '/login') return serve(['index.html','text/html']);
+      if (method === 'POST' && path === '/api/password-reset/request') {
+        return json(200,resetRequest(db,await readBody(req),req.socket.remoteAddress,now,deliverResetCode));
+      }
+      if (method === 'POST' && path === '/api/password-reset/confirm') {
+        return json(200,resetPassword(db,await readBody(req),now));
+      }
       if (method === 'GET' && Object.hasOwn(pages,path)) {
         if (!user) { res.writeHead(302,{ Location: '/login' }); return res.end(); }
         if (!hasRole(user,pages[path])) fail(403,'Você não tem acesso a esta página.');
@@ -760,31 +1147,47 @@ export function createApp(db = openDatabase(), clock = Date.now) {
         const email = label(body.email,'o usuário, e-mail ou telefone',254).toLowerCase();
         if (typeof body.password !== 'string' || !body.password.length || body.password.length > 256) fail(400,'Informe a senha.');
         const phone = /^[\d\s()+.-]+$/.test(email) ? customerPhoneKey(email) : null;
-        const account = db.prepare("SELECT id,password,email FROM users WHERE deleted_at IS NULL AND ((email NOT LIKE 'phone:%' AND email = ?) OR phone = ?)").get(email,phone);
-        if (!verifyPassword(body.password,account?.password || dummyPassword) || !account || (demoLogins.includes(account.email) && process.env.NODE_ENV === 'production')) fail(401,'Usuário ou senha inválidos.');
+        const account = db.prepare("SELECT id,password,email FROM users WHERE deleted_at IS NULL AND id NOT IN (SELECT user_id FROM platform_shop_actors) AND ((email NOT LIKE 'phone:%' AND email = ?) OR phone = ?)").get(email,phone);
+        if (!account || !verifyPassword(body.password,account.password) ||
+            (demoLogins.includes(account.email) && process.env.NODE_ENV === 'production')) {
+          return loginPlatform(email,body.password);
+        }
         const session = randomBytes(32).toString('hex');
         transaction(db, () => {
           db.prepare('DELETE FROM sessions WHERE expires <= ? OR token = ?').run(now,token ? digest(token) : '');
           db.prepare('INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)').run(digest(session),account.id,now + sessionLifetime);
+          if (platformToken) db.prepare('UPDATE platform_sessions SET shop_id = NULL WHERE token = ?').run(digest(platformToken));
         });
         cookie(session,sessionLifetime / 1000);
         return json(200,{ ok: true });
       }
       if (!path.startsWith('/api/')) fail(404,'Página não encontrada.');
       if (!user) fail(401,'Entre para continuar.');
-      if (method === 'GET') return json(200,getApi(db,user,path,searchParams,now));
+      const sessionKey = account => digest(account.platform_admin_id ? platformToken : token);
+      if (method === 'GET') {
+        checkScope(user);
+        return json(200,getApi(db,user,path,searchParams,now,sessionKey(user)));
+      }
       const body = await readBody(req);
       const currentUser = sessionUser();
       if (!currentUser) fail(401,'Entre para continuar.');
+      checkScope(currentUser,true);
       if (method === 'POST' && path === '/api/logout') {
+        if (currentUser.platform_admin_id) fail(403,'Volte à administração para sair.');
         db.prepare('DELETE FROM sessions WHERE token = ?').run(digest(token));
         cookie('',0);
         return json(200,{ ok: true });
       }
-      return json(method === 'POST' && ['/api/appointments','/api/users'].includes(path) ? 201 : 200,writeApi(db,currentUser,method,path,body,now));
+      const write = () => writeApi(db,currentUser,method,path,body,now,sessionKey(currentUser));
+      const result = currentUser.platform_admin_id ? transaction(db,() => {
+        const value = write();
+        auditPlatform(db,currentUser.platform_admin_id,currentUser.shop_id,method,path,now);
+        return value;
+      }) : write();
+      return json(method === 'POST' && ['/api/appointments','/api/users','/api/direct-sales'].includes(path) ? 201 : 200,result);
     } catch (error) {
       if (!error.status) console.error(error);
-      json(error.status || 500,{ error: error.status ? error.message : 'Não foi possível concluir a operação.' });
+      json(error.status || 500,{ error: error.status ? error.message : 'Não foi possível concluir a operação.',code:error.code && error.status ? error.code : undefined });
     }
   });
 }
@@ -794,30 +1197,3 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const host = process.env.HOST || '127.0.0.1';
   createApp().listen(port,host,() => console.log('BarberPro disponível em http://' + host + ':' + port));
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -27,8 +27,9 @@ try {
     transaction(db,() => {
       if (!db.prepare('SELECT id FROM shops WHERE id = ?').get(Number(id))) throw new Error('Barbearia não encontrada.');
       if (db.prepare('SELECT id FROM users WHERE email = ?').get(email.toLowerCase())) throw new Error('E-mail já cadastrado.');
-      db.prepare('INSERT INTO users(shop_id,name,email,password,role) VALUES(?,?,?,?,?)')
-        .run(Number(id),name.trim(),email.toLowerCase(),hashPassword(password),roles.get(profile));
+      const user = db.prepare('INSERT INTO users(shop_id,name,email,password,role) VALUES(?,?,?,?,?)')
+        .run(Number(id),name.trim(),email.toLowerCase(),hashPassword(password),roles.get(profile)).lastInsertRowid;
+      if (profile === 'dono') db.prepare('INSERT OR IGNORE INTO shop_principals(shop_id,user_id) VALUES(?,?)').run(Number(id),user);
     });
     console.log('Credencial criada para',email.toLowerCase());
     console.log('Senha gerada:',password);
